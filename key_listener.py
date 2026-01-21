@@ -126,6 +126,7 @@ def build_environment(info: pwd.struct_passwd) -> dict[str, str]:
             "XDG_RUNTIME_DIR": str(runtime_dir),
             "DISPLAY": getattr(config, "DISPLAY", ":0"),
             "WAYLAND_DISPLAY": discover_wayland_display(runtime_dir),
+            "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime_dir}/bus",
         }
     )
     return env
@@ -341,7 +342,9 @@ def main() -> None:
                             "sudo",
                             "-u",
                             config.TARGET_USER,
-                            "-E",
+                            "env",
+                            f"DBUS_SESSION_BUS_ADDRESS={env.get('DBUS_SESSION_BUS_ADDRESS', '')}",
+                            f"XDG_RUNTIME_DIR={env.get('XDG_RUNTIME_DIR', '')}",
                             "arecord",
                             "-f",
                             getattr(config, "SAMPLE_FORMAT", "S16_LE"),
