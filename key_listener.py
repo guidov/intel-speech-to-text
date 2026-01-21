@@ -12,6 +12,7 @@ import logging
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 import pwd
 
@@ -61,6 +62,34 @@ def resolve_user(username: str) -> pwd.struct_passwd:
     except KeyError as exc:  # pragma: no cover - system configuration error
         logging.error("Configured user %s does not exist", username)
         raise SystemExit(1) from exc
+
+
+def wait_for_user_session(user_info: pwd.struct_passwd) -> None:
+    """Wait for the user's graphical session (DBus and Wayland) to be ready."""
+    runtime_dir = Path(f"/run/user/{user_info.pw_uid}")
+    logging.info("Waiting for user session at %s...", runtime_dir)
+
+    while True:
+        if not runtime_dir.exists():
+            time.sleep(2)
+            continue
+        
+        # Check for DBus socket (critical for audio)
+        bus_socket = runtime_dir / "bus"
+        if not bus_socket.exists():
+             logging.debug("Waiting for DBus socket %s", bus_socket)
+             time.sleep(2)
+             continue
+
+        # Check for Wayland display (optional but good indicator of full session)
+        wayland_displays = list(runtime_dir.glob("wayland-*"))
+        if not wayland_displays:
+             logging.debug("Waiting for Wayland display in %s", runtime_dir)
+             time.sleep(2)
+             continue
+        
+        logging.info("User session detected: DBus and %s found.", [p.name for p in wayland_displays])
+        break
 
 
 def discover_wayland_display(runtime_dir: Path) -> str:
@@ -274,6 +303,7 @@ def main() -> None:
         raise SystemExit(1)
 
     user_info = resolve_user(config.TARGET_USER)
+    wait_for_user_session(user_info)
     env = build_environment(user_info)
 
     audio_file = Path(config.AUDIO_FILE)
