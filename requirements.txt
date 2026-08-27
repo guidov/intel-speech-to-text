@@ -2,7 +2,14 @@
 openai-whisper
 evdev
 
-# Intel XPU optimizations
-torch==2.8.0+xpu
+# Intel XPU. PyTorch has supported Intel GPUs natively since 2.8, Battlemage
+# included, so torch alone is enough to reach an Arc B580 -- verify with
+# `python -c "import torch; print(torch.xpu.is_available())"`.
+torch>=2.8.0
 --extra-index-url=https://download.pytorch.org/whl/xpu
-intel-extension-for-pytorch @ https://intel-extension-for-pytorch.s3.us-east-1.amazonaws.com/ipex_dev/xpu/intel_extension_for_pytorch-2.8.10.post0%2Bxpu-cp312-cp312-linux_x86_64.whl
+
+# Optional. Only needed on torch builds predating native XPU support; the code
+# calls ipex.optimize() when it is importable and skips it otherwise. The pin
+# below is cp312-only and does not match newer torch -- install it by hand if
+# you actually need it.
+# intel-extension-for-pytorch @ https://intel-extension-for-pytorch.s3.us-east-1.amazonaws.com/ipex_dev/xpu/intel_extension_for_pytorch-2.8.10.post0%2Bxpu-cp312-cp312-linux_x86_64.whl

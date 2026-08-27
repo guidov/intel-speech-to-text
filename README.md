@@ -17,7 +17,7 @@ hold-Right-Ctrl workflow.
 
 | | `key_listener.py` (original) | `dictate.py` (whisper.cpp) |
 |---|---|---|
-| engine | OpenAI Whisper + IPEX | whisper.cpp 1.9.3 |
+| engine | OpenAI Whisper (PyTorch) | whisper.cpp 1.9.3 |
 | Intel GPU path | XPU / oneAPI | **Vulkan** |
 | model | `medium.en` | `large-v3-turbo` q8_0 |
 | model residency | loaded once at startup | resident in a separate server |
@@ -112,8 +112,16 @@ did not come with it. Every one of those services now fails at exec.
 `intel-speech-to-text.service` last ran successfully on 27 Feb 2026. To revive
 that path rather than use `dictate.py`, recreate the environment under
 miniconda and update `PYTHON_VENV` in `config.py` plus `ExecStart` in the
-unit files. `torch 2.13.0+xpu` in `/scratch/guido/miniconda3/envs/vllm-xpu`
-does still see the B580, so the XPU route remains viable.
+unit files. The XPU route itself is fine: `torch 2.13.0+xpu` in
+`/scratch/guido/miniconda3/envs/vllm-xpu` reports the B580 from
+`torch.xpu.is_available()` with no IPEX imported at all.
+
+That last point matters for rebuilding the environment. PyTorch has supported
+Intel GPUs natively since 2.8, so IPEX is no longer needed for Battlemage.
+Both backends previously imported it unconditionally and exited if it was
+missing; they now treat it as optional, calling `ipex.optimize()` only when
+it is importable. `requirements.txt` no longer pins it -- the old pin was
+cp312-only and would not have matched a current torch anyway.
 
 ---
 

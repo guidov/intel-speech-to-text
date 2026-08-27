@@ -28,11 +28,18 @@ try:
     from evdev.events import KeyEvent
     import whisper
     import torch
-    import intel_extension_for_pytorch as ipex
 except ImportError as exc:  # pragma: no cover - dependency issue
     raise SystemExit(
         "Required packages are missing. Install dependencies with pip install -r requirements.txt"
     ) from exc
+
+# PyTorch supports Intel XPU natively as of 2.8, Battlemage included, so IPEX
+# is no longer required to reach the GPU. Use it when it is installed -- older
+# torch builds still need it for xpu -- but do not hard-fail without it.
+try:
+    import intel_extension_for_pytorch as ipex
+except ImportError:
+    ipex = None
 
 
 def setup_logging() -> None:
@@ -136,9 +143,12 @@ def create_whisper_model() -> whisper.Whisper:
     # Apply IPEX optimizations for inference on XPU
     if device == "xpu":
         model.eval()  # Set to evaluation mode for inference
-        with torch.no_grad():
-            model = ipex.optimize(model, dtype=torch.float32)
-        logging.info("IPEX optimizations applied to model")
+        if ipex is not None:
+            with torch.no_grad():
+                model = ipex.optimize(model, dtype=torch.float32)
+            logging.info("IPEX optimizations applied to model")
+        else:
+            logging.info("Using PyTorch native XPU support (IPEX not installed)")
     
     logging.info("Model loaded and ready for transcription")
     return model
