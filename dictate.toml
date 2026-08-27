@@ -60,7 +60,7 @@ carry_initial_prompt = false
 #               paste in most terminals: they bind Ctrl+Shift+V, and zsh reads
 #               Ctrl+V as quoted-insert.
 #   "clipboard" copy only; paste it yourself.
-mode = "type"
+mode = "paste"
 # Milliseconds between keystrokes in "type" mode. 0 is fastest.
 key_delay = 0
 # Milliseconds each key is held down in "type" mode (default was 20). 0 is fastest.
