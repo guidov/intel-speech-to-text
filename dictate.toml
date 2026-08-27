@@ -27,6 +27,31 @@ beam_size = 0
 # Text appended after each transcription.
 suffix = " "
 
+# Initial prompt. Whisper conditions on this as if it were the preceding
+# transcript, so it biases both vocabulary and *style* -- which is what makes
+# spoken "dash l r t" come out as "-lrt" instead of the words. Write it as a
+# sample of the output you want, not as an instruction: Whisper does not
+# follow instructions, it imitates.
+#
+# Hard limit is 224 tokens; anything longer is silently truncated from the
+# front. If short or unclear audio starts echoing fragments of this text back
+# at you, that is prompt hallucination -- shorten it.
+prompt = """
+I am dictating into a terminal and an editor. Let's run git commit -am "fix
+off-by-one in the parser", then git push -u origin main. Check the logs with
+journalctl --user -u dictate -f, and list them using ls -lrt /var/log. Search
+the tree with grep -rn "TODO" src/ | head -20. Install the deps by running uv
+pip install numpy requests, then python3 -m pytest tests/ -k auth -v. Restart
+it with sudo systemctl restart nginx, and bring the stack up using docker
+compose up -d --build. Refactor that handler to return early, add a null
+check, and make it a dataclass. The CI test fails on Python 3.12, so let's
+pin the version and open a PR.
+"""
+
+# Prepend the prompt to every decode window, not just the first. Utterances
+# this short are a single window, so this rarely matters.
+carry_initial_prompt = false
+
 [output]
 # How to deliver the text:
 #   "type"      ydotool synthesises the keystrokes. Works in terminals and

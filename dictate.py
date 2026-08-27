@@ -122,7 +122,16 @@ class Transcriber:
         tcfg = cfg.get("transcribe", {})
         self.language = tcfg.get("language", "")
         self.beam_size = int(tcfg.get("beam_size", 0))
+        self.prompt = " ".join(tcfg.get("prompt", "").split())
+        self.carry_prompt = bool(tcfg.get("carry_initial_prompt", False))
         self.session = requests.Session()
+
+        # whisper truncates the initial prompt at 224 tokens. We cannot count
+        # them without the model's tokenizer, so warn on a rough character
+        # estimate rather than let it be silently cut.
+        if len(self.prompt) > 850:
+            log(f"initial prompt is {len(self.prompt)} chars (~{len(self.prompt)//4} "
+                "tokens); whisper truncates past 224 and will drop the front")
 
     def __call__(self, wav: bytes) -> str:
         data = {
@@ -134,6 +143,10 @@ class Transcriber:
             data["language"] = self.language
         if self.beam_size > 0:
             data["beam_size"] = str(self.beam_size)
+        if self.prompt:
+            data["prompt"] = self.prompt
+            if self.carry_prompt:
+                data["carry_initial_prompt"] = "true"
         resp = self.session.post(
             self.url,
             files={"file": ("audio.wav", wav, "audio/wav")},
