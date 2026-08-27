@@ -24,7 +24,7 @@ hold-Right-Ctrl workflow.
 | privileges | **runs as root** | unprivileged user service |
 | memory peak | ~8.5 GB | ~1.5 GB GPU + ~90 MB client |
 | capture | `arecord` to `/tmp` | in-process, no temp file |
-| typing | `ydotool type`, char by char | clipboard + one Ctrl+V |
+| typing | `ydotool type` | `ydotool type`, or clipboard + Ctrl+V |
 | audio | 16 kHz via ALSA | 16 kHz, resampled by PortAudio |
 
 Prefer `dictate.py`. Vulkan is the better Intel path in 2026 — SYCL is
@@ -86,6 +86,11 @@ journalctl --user -u dictate -f     # watch it work
 ```
 
 Settings live in `dictate.toml`.
+
+Text is delivered with `ydotool type` by default, which works in terminals and
+browsers alike. `mode = "paste"` is faster for long text but only suits GUI
+apps: most terminals bind Ctrl+Shift+V rather than Ctrl+V, and zsh reads
+Ctrl+V as quoted-insert. `mode = "clipboard"` copies without delivering.
 
 ### Choosing the Vulkan device
 

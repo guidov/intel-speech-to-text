@@ -149,19 +149,40 @@ class Transcriber:
 # --------------------------------------------------------------------------
 
 class Typist:
-    """Delivers text to the focused window via the Wayland clipboard."""
+    """Delivers transcribed text to whatever window has focus.
+
+    Default is "type": ydotool synthesises the keystrokes, which lands in
+    terminals and browsers alike. "paste" is faster for long text but Ctrl+V
+    does not paste in most terminals -- they bind Ctrl+Shift+V, and zsh reads
+    Ctrl+V as quoted-insert -- so it is not the default.
+    """
 
     def __init__(self, cfg: dict):
         ocfg = cfg.get("output", {})
-        self.mode = ocfg.get("mode", "paste")
+        self.mode = ocfg.get("mode", "type")
+        self.key_delay = int(ocfg.get("key_delay", 0))
         self.restore = ocfg.get("restore_clipboard", True)
         self.env = dict(os.environ)
         self.socket = self.env.setdefault(
             "YDOTOOL_SOCKET", f"/run/user/{os.getuid()}/.ydotool_socket"
         )
-        if self.mode == "paste" and not os.path.exists(self.socket):
-            log(f"ydotool socket missing: {self.socket} -- text will be copied "
-                "but not pasted. Is ydotoold running?")
+        if self.mode in ("type", "paste") and not os.path.exists(self.socket):
+            log(f"ydotool socket missing: {self.socket} -- "
+                "text cannot be delivered. Is ydotoold running?")
+
+    def _ydotool(self, args: list[str]) -> bool:
+        try:
+            result = subprocess.run(
+                ["ydotool", *args], env=self.env, timeout=30, capture_output=True,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            log(f"ydotool failed: {exc}")
+            return False
+        if result.returncode != 0:
+            log(f"ydotool exited {result.returncode}: "
+                f"{result.stderr.decode(errors='replace').strip()}")
+            return False
+        return True
 
     def _clipboard_get(self) -> bytes | None:
         try:
@@ -181,26 +202,22 @@ class Typist:
             return False
 
     def __call__(self, text: str) -> None:
+        if self.mode == "type":
+            # No clipboard involved, so nothing of yours gets clobbered.
+            self._ydotool(["type", "--key-delay", str(self.key_delay), text])
+            return
+
         previous = self._clipboard_get() if self.restore else None
         if not self._clipboard_set(text.encode()):
             return
-        if self.mode != "paste":
+        if self.mode == "clipboard":
             return
 
-        try:
-            result = subprocess.run(
-                ["ydotool", "key",
-                 f"{KEY_LEFTCTRL}:1", f"{KEY_V}:1", f"{KEY_V}:0", f"{KEY_LEFTCTRL}:0"],
-                env=self.env, timeout=5, capture_output=True,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            log(f"ydotool paste failed: {exc} -- text is on the clipboard")
-            return
-
-        if result.returncode != 0:
-            log(f"ydotool exited {result.returncode}: "
-                f"{result.stderr.decode(errors='replace').strip()} "
-                "-- text is on the clipboard")
+        if not self._ydotool(
+            ["key", f"{KEY_LEFTCTRL}:1", f"{KEY_V}:1",
+             f"{KEY_V}:0", f"{KEY_LEFTCTRL}:0"]
+        ):
+            log("text is still on the clipboard")
             return
 
         if previous is not None:

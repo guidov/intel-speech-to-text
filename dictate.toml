@@ -28,9 +28,17 @@ beam_size = 0
 suffix = " "
 
 [output]
-# how to deliver text: "paste" (clipboard + ctrl+v via ydotool) or "clipboard" (copy only)
-mode = "paste"
-# restore whatever was on the clipboard before we clobbered it
+# How to deliver the text:
+#   "type"      ydotool synthesises the keystrokes. Works in terminals and
+#               browsers alike, and never touches your clipboard.
+#   "paste"     clipboard + Ctrl+V. Faster for long text, but Ctrl+V does not
+#               paste in most terminals: they bind Ctrl+Shift+V, and zsh reads
+#               Ctrl+V as quoted-insert.
+#   "clipboard" copy only; paste it yourself.
+mode = "type"
+# Milliseconds between keystrokes in "type" mode. 0 is fastest.
+key_delay = 0
+# "paste" mode only: restore whatever was on the clipboard before we clobbered it.
 restore_clipboard = true
 
 [feedback]
