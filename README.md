@@ -92,6 +92,55 @@ browsers alike. `mode = "paste"` is faster for long text but only suits GUI
 apps: most terminals bind Ctrl+Shift+V rather than Ctrl+V, and zsh reads
 Ctrl+V as quoted-insert. `mode = "clipboard"` copies without delivering.
 
+### Where the time goes, and two optimisations not to make
+
+Latency is almost independent of how long you speak:
+
+| audio | latency |
+|---|---|
+| 3.2 s of speech | 445 ms |
+| 11 s of speech | 502 ms |
+
+Whisper pads every utterance to a fixed 30-second window and encodes all of
+it, so roughly 445 ms here is constant encode cost and decode contributed
+only ~57 ms across four times the speech. Anything that speeds up *decode*
+therefore has little to offer this workload.
+
+**Do not reduce `audio_ctx`.** Shrinking the encoder window is the one large
+speed lever, and it looks free:
+
+| audio_ctx | jfk.wav (11 s) | short command |
+|---|---|---|
+| 1500 (default) | 541 ms | 447 ms |
+| 1000 | 342 ms | 267 ms |
+| 768 | 285 ms | 202 ms |
+
+It is not free. At `-ac 1000` a 16-second sample degenerates into repetition
+loops, non-deterministically. Four runs over byte-identical input:
+
+```
+run 1: ...purple elephant marmalade. Purple elephant marmalade.
+run 2: ...marmalade. Purple elephant marmalade. Purple elephant marmalade.
+       The final words of this recording are purple elephant marmalade. ...
+run 3: ...purple elephant marmalade.                      <- correct
+run 4: ...marmalade. Purple elephant marmalade. Purple elephant marmalade.
+```
+
+One clean run in four. Cutting the encoder's context makes the decoder lose
+its place near the window boundary. Short utterances usually survive, which
+is what makes this trap attractive: it looks like a 1.6x win until someone
+dictates a paragraph. `-ac 768` also began dropping words on short audio
+("List the files" became "List ma files"). The default of 1500 stays.
+
+**Mesa 26.1.7 will not do much for dictation.**
+[llama.cpp discussion #27777](https://github.com/ggml-org/llama.cpp/discussions/27777)
+reports Vulkan throughput on the B580 roughly doubling with Mesa 26.1.7 over
+26.0.8. That measurement is token generation, which is pure decode -- about
+10% of an utterance here, so even a doubling saves perhaps 25 ms of 445. It
+is well worth doing for Ollama or llama.cpp on this machine, just not for
+this program. Mesa is also the display driver and 26.1.7 needs a PPA on
+Ubuntu 26.04, so snapshot before upgrading.
+
 ### Choosing the Vulkan device
 
 `ggml_vulkan` enumerates the AMD 760M iGPU as device 0 and the Arc B580 as
