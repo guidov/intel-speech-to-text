@@ -19,6 +19,7 @@ import glob
 import io
 import os
 import selectors
+import shutil
 import subprocess
 import sys
 import threading
@@ -155,60 +156,105 @@ class Typist:
         self.mode = ocfg.get("mode", "paste")
         self.restore = ocfg.get("restore_clipboard", True)
         self.env = dict(os.environ)
-        self.env.setdefault(
+        self.socket = self.env.setdefault(
             "YDOTOOL_SOCKET", f"/run/user/{os.getuid()}/.ydotool_socket"
         )
+        if self.mode == "paste" and not os.path.exists(self.socket):
+            log(f"ydotool socket missing: {self.socket} -- text will be copied "
+                "but not pasted. Is ydotoold running?")
 
     def _clipboard_get(self) -> bytes | None:
         try:
             return subprocess.run(
                 ["wl-paste", "--no-newline"], capture_output=True, timeout=2
             ).stdout
-        except Exception:
+        except (OSError, subprocess.SubprocessError) as exc:
+            log(f"could not read clipboard: {exc}")
             return None
 
-    def _clipboard_set(self, data: bytes) -> None:
-        subprocess.run(["wl-copy"], input=data, timeout=2)
+    def _clipboard_set(self, data: bytes) -> bool:
+        try:
+            subprocess.run(["wl-copy"], input=data, timeout=2, check=True)
+            return True
+        except (OSError, subprocess.SubprocessError) as exc:
+            log(f"wl-copy failed: {exc}")
+            return False
 
     def __call__(self, text: str) -> None:
         previous = self._clipboard_get() if self.restore else None
-        self._clipboard_set(text.encode())
+        if not self._clipboard_set(text.encode()):
+            return
+        if self.mode != "paste":
+            return
 
-        if self.mode == "paste":
-            subprocess.run(
+        try:
+            result = subprocess.run(
                 ["ydotool", "key",
                  f"{KEY_LEFTCTRL}:1", f"{KEY_V}:1", f"{KEY_V}:0", f"{KEY_LEFTCTRL}:0"],
-                env=self.env, timeout=5,
+                env=self.env, timeout=5, capture_output=True,
             )
-            if previous is not None:
-                # Give the target app a moment to read the selection back.
-                time.sleep(0.25)
-                self._clipboard_set(previous)
+        except (OSError, subprocess.SubprocessError) as exc:
+            log(f"ydotool paste failed: {exc} -- text is on the clipboard")
+            return
+
+        if result.returncode != 0:
+            log(f"ydotool exited {result.returncode}: "
+                f"{result.stderr.decode(errors='replace').strip()} "
+                "-- text is on the clipboard")
+            return
+
+        if previous is not None:
+            # Give the target app a moment to read the selection back.
+            time.sleep(0.25)
+            self._clipboard_set(previous)
+
+
+# Ordered by preference. aplay is deliberately absent: it cannot decode the
+# .oga files these cues live in.
+SOUND_PLAYERS = (
+    ("pw-play", lambda path: ["pw-play", path]),
+    ("paplay", lambda path: ["paplay", path]),
+    ("canberra-gtk-play", lambda path: ["canberra-gtk-play", "-f", path]),
+)
 
 
 class Feedback:
+    """Optional audible/visual cues. Never fatal: dictation matters, cues do not."""
+
     def __init__(self, cfg: dict):
         fcfg = cfg.get("feedback", {})
-        self.notify = fcfg.get("notify", False)
-        self.sound = fcfg.get("sound", True)
+        self.notify = bool(fcfg.get("notify", False)) and bool(shutil.which("notify-send"))
+
+        self.build_cmd = None
+        if fcfg.get("sound", True):
+            for name, build in SOUND_PLAYERS:
+                if shutil.which(name):
+                    self.build_cmd = build
+                    log(f"sound cues via {name}")
+                    break
+            else:
+                log("no audio player found "
+                    f"({', '.join(n for n, _ in SOUND_PLAYERS)}); sound cues disabled")
+
+    def _spawn(self, cmd: list[str]) -> None:
+        try:
+            subprocess.Popen(
+                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            log(f"feedback command {cmd[0]!r} failed: {exc}")
 
     def _play(self, name: str) -> None:
-        if not self.sound:
+        if self.build_cmd is None:
             return
         path = f"/usr/share/sounds/freedesktop/stereo/{name}.oga"
         if os.path.exists(path):
-            subprocess.Popen(
-                ["paplay", path],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
+            self._spawn(self.build_cmd(path))
 
     def _notify(self, body: str) -> None:
         if not self.notify:
             return
-        subprocess.Popen(
-            ["notify-send", "-t", "1500", "-a", "dictate", "dictate", body],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
+        self._spawn(["notify-send", "-t", "1500", "-a", "dictate", "dictate", body])
 
     def recording(self) -> None:
         self._play("dialog-information")
@@ -323,7 +369,10 @@ def main() -> int:
             return
         log(f"({duration:.1f}s) {text}")
         feedback.done(text)
-        typist(text + suffix)
+        try:
+            typist(text + suffix)
+        except Exception as exc:
+            log(f"could not deliver text: {exc!r}")
 
     try:
         while True:
@@ -332,21 +381,31 @@ def main() -> int:
                     if event.type != evdev.ecodes.EV_KEY or event.code != keycode:
                         continue
                     # value: 1 = press, 0 = release, 2 = autorepeat
-                    if event.value == 1 and not held:
-                        held = True
-                        started_at = time.monotonic()
-                        recorder.start()
-                        feedback.recording()
-                    elif event.value == 0 and held:
+                    try:
+                        if event.value == 1 and not held:
+                            held = True
+                            started_at = time.monotonic()
+                            recorder.start()
+                            feedback.recording()
+                        elif event.value == 0 and held:
+                            held = False
+                            duration = time.monotonic() - started_at
+                            audio = recorder.stop()
+                            if duration < min_duration or audio.size == 0:
+                                log(f"too short ({duration:.2f}s), ignored")
+                                continue
+                            threading.Thread(
+                                target=finish, args=(audio, duration), daemon=True
+                            ).start()
+                    except Exception as exc:
+                        # A dictation that goes wrong must not take the listener
+                        # with it; the next keypress should still work.
+                        log(f"error handling keypress: {exc!r}")
                         held = False
-                        duration = time.monotonic() - started_at
-                        audio = recorder.stop()
-                        if duration < min_duration or audio.size == 0:
-                            log(f"too short ({duration:.2f}s), ignored")
-                            continue
-                        threading.Thread(
-                            target=finish, args=(audio, duration), daemon=True
-                        ).start()
+                        try:
+                            recorder.stop()
+                        except Exception:
+                            pass
     except KeyboardInterrupt:
         log("bye")
     finally:
