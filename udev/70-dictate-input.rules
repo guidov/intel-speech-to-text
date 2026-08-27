@@ -1,0 +1,3 @@
+# Let the 'input' group read keyboard events so dictate can watch for its
+# push-to-talk key under Wayland. Read-only: no injection rights are granted.
+KERNEL=="event*", SUBSYSTEM=="input", MODE="0640", GROUP="input"

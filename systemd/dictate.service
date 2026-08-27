@@ -1,0 +1,14 @@
+[Unit]
+Description=Push-to-talk dictation client (whisper.cpp backend)
+After=whisper-server.service
+Wants=whisper-server.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/guido/intel-speech-to-text
+ExecStart=/scratch/guido/stt/venv/bin/python /home/guido/intel-speech-to-text/dictate.py
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

@@ -10,6 +10,113 @@ The nice thing about this framework is that it allows input into any application
 
 ---
 
+## Two backends
+
+This repo now carries two independent implementations. Both give you the same
+hold-Right-Ctrl workflow.
+
+| | `key_listener.py` (original) | `dictate.py` (whisper.cpp) |
+|---|---|---|
+| engine | OpenAI Whisper + IPEX | whisper.cpp 1.9.3 |
+| Intel GPU path | XPU / oneAPI | **Vulkan** |
+| model | `medium.en` | `large-v3-turbo` q8_0 |
+| model residency | loaded once at startup | resident in a separate server |
+| privileges | **runs as root** | unprivileged user service |
+| memory peak | ~8.5 GB | ~1.5 GB GPU + ~90 MB client |
+| capture | `arecord` to `/tmp` | in-process, no temp file |
+| typing | `ydotool type`, char by char | clipboard + one Ctrl+V |
+| audio | 16 kHz via ALSA | 16 kHz, resampled by PortAudio |
+
+Prefer `dictate.py`. Vulkan is the better Intel path in 2026 — SYCL is
+reported garbled or much slower on Battlemage, and IPEX-LLM is archived.
+
+### On root
+
+The original design needs root because reading `/dev/input/event*` requires
+it by default, and the README argued that root is what makes typing into any
+application possible. That second part is not so. `udev/70-dictate-input.rules`
+grants the `input` group **read-only** access to event devices, and injection
+is already handled by `ydotoold`, which runs as your user against `/dev/uinput`.
+`dictate.py` therefore reaches every application with no elevated privileges
+at all.
+
+Read-only is deliberate. Do not widen the rule to 0660: write access to an
+event node permits injecting events into it. `evdev.list_devices()` will
+appear to demand it — it calls `is_device(writable=True)` and silently hides
+any node it cannot also write — but `InputDevice` opens read-only perfectly
+well, so `dictate.py` enumerates devices itself.
+
+### Measured
+
+`samples/jfk.wav`, 11 s of speech, `large-v3-turbo` q8_0:
+
+| backend | cold | warm |
+|---|---|---|
+| CPU (Ryzen 5 8600G) | ~10.1 s | — |
+| AMD 760M iGPU, Vulkan | 1.60 s | 1.21 s |
+| **Arc B580, Vulkan** | 1.90 s | **0.51 s** |
+
+Cold runs include Vulkan shader compilation, which the B580 pays more of and
+which the resident server pays exactly once. Judge by the warm column. The
+original backend has not been benchmarked head-to-head because its Python
+environment no longer exists on this machine — see below.
+
+### Install
+
+```bash
+./scripts/setup-whispercpp.sh          # build, weights, venv
+
+sudo cp udev/70-dictate-input.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules
+sudo udevadm trigger --subsystem-match=input
+
+cp systemd/whisper-server.service systemd/dictate.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now whisper-server.service dictate.service
+```
+
+These are **user** units (`systemctl --user`), unlike the original's system
+units in `/etc/systemd/system`. You must be in the `input` group; you already
+are if `groups` lists it, and no logout is needed after `udevadm trigger`.
+
+```bash
+python dictate.py --list-keys       # which keyboards are readable
+python dictate.py --once FILE.wav   # transcribe a file and print it
+journalctl --user -u dictate -f     # watch it work
+```
+
+Settings live in `dictate.toml`.
+
+### Choosing the Vulkan device
+
+`ggml_vulkan` enumerates the AMD 760M iGPU as device 0 and the Arc B580 as
+device 1, and defaults to 0 — which is 2.4x slower here. `whisper-server` has
+no device flag, so the unit sets `GGML_VK_VISIBLE_DEVICES=1`. Verify with:
+
+```bash
+journalctl --user -u whisper-server | grep -A1 "Vulkan devices"
+```
+
+Re-check that index if you ever add or remove a GPU.
+
+---
+
+## Known broken: the original backend's interpreter
+
+`config.py` and the three units in `/etc/systemd/system` point at
+`/home/guido/anaconda3/envs/intel-stt/bin/python`. `~/anaconda3` is a symlink
+to `/scratch/guido/anaconda3`, which no longer exists — the Anaconda install
+was replaced by `/scratch/guido/miniconda3`, and the `intel-stt` environment
+did not come with it. Every one of those services now fails at exec.
+
+`intel-speech-to-text.service` last ran successfully on 27 Feb 2026. To revive
+that path rather than use `dictate.py`, recreate the environment under
+miniconda and update `PYTHON_VENV` in `config.py` plus `ExecStart` in the
+unit files. `torch 2.13.0+xpu` in `/scratch/guido/miniconda3/envs/vllm-xpu`
+does still see the B580, so the XPU route remains viable.
+
+---
+
 ## Features
 
 - **Hold-to-talk workflow** – press and hold a configurable key (e.g., Right Ctrl) to record; release to transcribe and type the text.
@@ -24,14 +131,23 @@ The nice thing about this framework is that it allows input into any application
 
 ```
 .
-├── config.example.py        # Template with all tunable settings
+├── dictate.py               # whisper.cpp client: evdev hotkey -> server -> paste
+├── dictate.toml             # Settings for dictate.py
+├── scripts/
+│   └── setup-whispercpp.sh  # Build whisper.cpp+Vulkan, fetch weights, make venv
+├── udev/
+│   └── 70-dictate-input.rules   # Read-only evdev access for the 'input' group
+│
+├── config.example.py        # Template with all tunable settings (original backend)
 ├── key_listener.py          # Root hotkey listener (records audio, launches STT)
 ├── detect_keyboard.py       # Helper script for keyboard device detection
-├── requirements.txt         # Python dependencies
-├── intel-speech-to-text        # Whisper transcription + ydotool typing
+├── requirements.txt         # Python dependencies (original backend)
+├── intel-speech-to-text     # Whisper transcription + ydotool typing
 ├── systemd/
+│   ├── whisper-server.service        # whisper.cpp server, user unit
+│   ├── dictate.service               # dictate.py client, user unit
 │   ├── intel-speech-to-text.service  # Service for key_listener.py
-│   └── ydotoold.service                 # ydotool daemon with boot sequencing fix
+│   └── ydotoold.service              # ydotool daemon with boot sequencing fix
 └── LICENSE
 ```
 

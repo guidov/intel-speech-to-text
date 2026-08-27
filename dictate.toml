@@ -1,0 +1,40 @@
+# dictate — configuration
+
+[server]
+# whisper.cpp server endpoint (started by whisper-server.service)
+url = "http://127.0.0.1:8910/inference"
+# seconds to wait for a transcription before giving up
+timeout = 120.0
+
+[hotkey]
+# evdev key name for push-to-talk. Hold to record, release to transcribe.
+# Common choices: KEY_RIGHTCTRL, KEY_RIGHTALT, KEY_RIGHTMETA, KEY_SCROLLLOCK
+key = "KEY_RIGHTCTRL"
+# Ignore taps shorter than this (seconds) so a normal Ctrl press does nothing.
+min_duration = 0.25
+
+[audio]
+# Capture straight at Whisper's native rate; PortAudio resamples properly.
+samplerate = 16000
+# Hard cap on a single utterance (seconds).
+max_duration = 300.0
+
+[transcribe]
+# "" = auto-detect. "en" is faster and more accurate if you only speak English.
+language = "en"
+# Greedy (0) is fastest. 5 is the old default; turbo rarely benefits.
+beam_size = 0
+# Text appended after each transcription.
+suffix = " "
+
+[output]
+# how to deliver text: "paste" (clipboard + ctrl+v via ydotool) or "clipboard" (copy only)
+mode = "paste"
+# restore whatever was on the clipboard before we clobbered it
+restore_clipboard = true
+
+[feedback]
+# desktop notification on start/stop
+notify = false
+# audible cue on record start/stop
+sound = true
