@@ -63,6 +63,8 @@ carry_initial_prompt = false
 mode = "type"
 # Milliseconds between keystrokes in "type" mode. 0 is fastest.
 key_delay = 0
+# Milliseconds each key is held down in "type" mode (default was 20). 0 is fastest.
+key_hold = 0
 # "paste" mode only: restore whatever was on the clipboard before we clobbered it.
 restore_clipboard = true
 

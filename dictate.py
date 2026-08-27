@@ -174,6 +174,7 @@ class Typist:
         ocfg = cfg.get("output", {})
         self.mode = ocfg.get("mode", "type")
         self.key_delay = int(ocfg.get("key_delay", 0))
+        self.key_hold = int(ocfg.get("key_hold", 0))
         self.restore = ocfg.get("restore_clipboard", True)
         self.env = dict(os.environ)
         self.socket = self.env.setdefault(
@@ -217,7 +218,12 @@ class Typist:
     def __call__(self, text: str) -> None:
         if self.mode == "type":
             # No clipboard involved, so nothing of yours gets clobbered.
-            self._ydotool(["type", "--key-delay", str(self.key_delay), text])
+            self._ydotool([
+                "type",
+                "--key-delay", str(self.key_delay),
+                "--key-hold", str(self.key_hold),
+                text,
+            ])
             return
 
         previous = self._clipboard_get() if self.restore else None
