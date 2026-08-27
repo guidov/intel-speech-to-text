@@ -18,8 +18,10 @@ import argparse
 import glob
 import io
 import os
+import queue
 import selectors
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -37,7 +39,14 @@ DEFAULT_CONFIG = Path(__file__).with_name("dictate.toml")
 
 # ydotool speaks raw kernel keycodes; see linux/input-event-codes.h
 KEY_LEFTCTRL = 29
+KEY_LEFTSHIFT = 42
 KEY_V = 47
+
+# modifier names accepted in output.paste_key
+PASTE_MODIFIERS = {
+    "ctrl": KEY_LEFTCTRL,
+    "shift": KEY_LEFTSHIFT,
+}
 
 
 def log(msg: str) -> None:
@@ -54,28 +63,34 @@ def load_config(path: Path) -> dict:
 # --------------------------------------------------------------------------
 
 class Recorder:
-    """Captures mono audio at Whisper's native rate for as long as it's held."""
+    """Captures mono audio at Whisper's native rate for as long as it's armed.
+
+    The PortAudio stream stays open for the life of the process. Opening and
+    closing it on every hold is what stalled the key loop for minutes when
+    PipeWire reconfigured between two capture clients; here the callback only
+    buffers while armed, so no audio is kept between holds.
+    """
 
     def __init__(self, samplerate: int, max_duration: float):
         self.samplerate = samplerate
         self.max_frames = int(max_duration * samplerate)
         self._chunks: list[np.ndarray] = []
         self._frames = 0
-        self._stream: sd.InputStream | None = None
+        self._armed = False
         self._lock = threading.Lock()
+        self._stream: sd.InputStream | None = None
 
     def _callback(self, indata, frames, time_info, status):
         if status:
             log(f"audio: {status}")
         with self._lock:
-            if self._frames < self.max_frames:
+            if self._armed and self._frames < self.max_frames:
                 self._chunks.append(indata.copy())
                 self._frames += frames
 
-    def start(self) -> None:
-        with self._lock:
-            self._chunks = []
-            self._frames = 0
+    def _open_stream(self) -> None:
+        if self._stream is not None:
+            return
         # Let PortAudio resample from the device rate; the old implementation
         # captured at 48k and dropped every third sample, which aliases badly.
         self._stream = sd.InputStream(
@@ -87,12 +102,26 @@ class Recorder:
         )
         self._stream.start()
 
-    def stop(self) -> np.ndarray:
-        if self._stream is not None:
-            self._stream.stop()
-            self._stream.close()
-            self._stream = None
+    def warmup(self) -> None:
+        """Open the microphone at startup so the first hold isn't delayed."""
+        try:
+            self._open_stream()
+        except Exception as exc:
+            log(f"microphone not open yet: {exc}")
+
+    def start(self) -> None:
         with self._lock:
+            self._chunks = []
+            self._frames = 0
+            self._armed = True
+        try:
+            self._open_stream()
+        except Exception as exc:
+            log(f"could not open microphone: {exc}")
+
+    def stop(self) -> np.ndarray:
+        with self._lock:
+            self._armed = False
             if not self._chunks:
                 return np.zeros(0, dtype=np.float32)
             return np.concatenate(self._chunks)[:, 0]
@@ -176,6 +205,13 @@ class Typist:
         self.key_delay = int(ocfg.get("key_delay", 0))
         self.key_hold = int(ocfg.get("key_hold", 0))
         self.restore = ocfg.get("restore_clipboard", True)
+        self.paste_key = ocfg.get("paste_key", "ctrl+v").lower().strip()
+        mods = [part.strip() for part in self.paste_key.split("+")[:-1]]
+        try:
+            self.paste_mods = [PASTE_MODIFIERS[m] for m in mods]
+        except KeyError:
+            log(f"unknown paste_key {self.paste_key!r}, using ctrl+v")
+            self.paste_mods = [KEY_LEFTCTRL]
         self.env = dict(os.environ)
         self.socket = self.env.setdefault(
             "YDOTOOL_SOCKET", f"/run/user/{os.getuid()}/.ydotool_socket"
@@ -207,6 +243,15 @@ class Typist:
             log(f"could not read clipboard: {exc}")
             return None
 
+    def _clipboard_readback(self) -> bytes | None:
+        """Quiet clipboard read used to verify wl-copy landed."""
+        try:
+            return subprocess.run(
+                ["wl-paste", "--no-newline"], capture_output=True, timeout=1
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            return None
+
     def _clipboard_set(self, data: bytes) -> bool:
         try:
             subprocess.run(["wl-copy"], input=data, timeout=2, check=True)
@@ -215,28 +260,52 @@ class Typist:
             log(f"wl-copy failed: {exc}")
             return False
 
+    def _type(self, text: str) -> None:
+        self._ydotool([
+            "type",
+            "--key-delay", str(self.key_delay),
+            "--key-hold", str(self.key_hold),
+            text,
+        ])
+
     def __call__(self, text: str) -> None:
         if self.mode == "type":
             # No clipboard involved, so nothing of yours gets clobbered.
-            self._ydotool([
-                "type",
-                "--key-delay", str(self.key_delay),
-                "--key-hold", str(self.key_hold),
-                text,
-            ])
+            self._type(text)
             return
 
         previous = self._clipboard_get() if self.restore else None
         if not self._clipboard_set(text.encode()):
+            # A hung compositor clipboard must not turn dictation into
+            # silence; typing is slower but always lands.
+            log("clipboard unavailable, typing instead")
+            self._type(text)
             return
         if self.mode == "clipboard":
             return
 
+        # wl-copy can return before the compositor registers the new
+        # selection; pasting that fast delivers whatever was on the clipboard
+        # before (a one-dictation lag). Wait until the new text is actually
+        # readable before sending the keystroke.
+        expected = text.encode()
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            if self._clipboard_readback() == expected:
+                break
+            time.sleep(0.05)
+        else:
+            log("clipboard never showed the new text, typing instead")
+            self._type(text)
+            return
+
+        press = [f"{code}:1" for code in self.paste_mods]
+        release = [f"{code}:0" for code in reversed(self.paste_mods)]
         if not self._ydotool(
-            ["key", f"{KEY_LEFTCTRL}:1", f"{KEY_V}:1",
-             f"{KEY_V}:0", f"{KEY_LEFTCTRL}:0"]
+            ["key", *press, f"{KEY_V}:1", f"{KEY_V}:0", *release]
         ):
-            log("text is still on the clipboard")
+            log("paste keystroke failed, typing instead")
+            self._type(text)
             return
 
         if previous is not None:
@@ -303,6 +372,40 @@ class Feedback:
     def error(self) -> None:
         self._play("dialog-error")
         self._notify("Transcription failed")
+
+
+# --------------------------------------------------------------------------
+# systemd watchdog
+# --------------------------------------------------------------------------
+
+def sd_notify(message: str) -> None:
+    """Best-effort notification to the service manager; never fatal."""
+    addr = os.environ.get("NOTIFY_SOCKET")
+    if not addr:
+        return
+    if addr.startswith("@"):
+        addr = "\0" + addr[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.connect(addr)
+            sock.sendall(message.encode())
+    except OSError:
+        pass
+
+
+def start_watchdog() -> None:
+    """Ping systemd every WatchdogSec/3 so a wedged loop is restarted."""
+    usec = int(os.environ.get("WATCHDOG_USEC", "0") or "0")
+    if usec <= 0:
+        return
+    interval = usec / 1e6 / 3
+
+    def _ping() -> None:
+        while True:
+            sd_notify("WATCHDOG=1")
+            time.sleep(interval)
+
+    threading.Thread(target=_ping, daemon=True).start()
 
 
 # --------------------------------------------------------------------------
@@ -388,6 +491,14 @@ def main() -> int:
 
     log(f"hold {key_name} to dictate — Ctrl-C to quit")
 
+    start_watchdog()
+    sd_notify("READY=1")
+    threading.Thread(target=recorder.warmup, daemon=True).start()
+
+    # Key events only enqueue; every audio and subprocess call happens off
+    # the selector loop, so nothing can deafen the listener again.
+    events: queue.Queue[tuple[str, float]] = queue.Queue()
+
     held = False
     started_at = 0.0
 
@@ -410,6 +521,32 @@ def main() -> int:
         except Exception as exc:
             log(f"could not deliver text: {exc!r}")
 
+    def audio_worker() -> None:
+        while True:
+            kind, duration = events.get()
+            try:
+                if kind == "press":
+                    recorder.start()
+                    feedback.recording()
+                else:
+                    audio = recorder.stop()
+                    if duration < min_duration or audio.size == 0:
+                        log(f"too short ({duration:.2f}s), ignored")
+                        continue
+                    threading.Thread(
+                        target=finish, args=(audio, duration), daemon=True
+                    ).start()
+            except Exception as exc:
+                # A dictation that goes wrong must not take the worker with
+                # it; the next keypress should still work.
+                log(f"error handling keypress: {exc!r}")
+                try:
+                    recorder.stop()
+                except Exception:
+                    pass
+
+    threading.Thread(target=audio_worker, daemon=True).start()
+
     try:
         while True:
             for skey, _ in sel.select():
@@ -417,31 +554,13 @@ def main() -> int:
                     if event.type != evdev.ecodes.EV_KEY or event.code != keycode:
                         continue
                     # value: 1 = press, 0 = release, 2 = autorepeat
-                    try:
-                        if event.value == 1 and not held:
-                            held = True
-                            started_at = time.monotonic()
-                            recorder.start()
-                            feedback.recording()
-                        elif event.value == 0 and held:
-                            held = False
-                            duration = time.monotonic() - started_at
-                            audio = recorder.stop()
-                            if duration < min_duration or audio.size == 0:
-                                log(f"too short ({duration:.2f}s), ignored")
-                                continue
-                            threading.Thread(
-                                target=finish, args=(audio, duration), daemon=True
-                            ).start()
-                    except Exception as exc:
-                        # A dictation that goes wrong must not take the listener
-                        # with it; the next keypress should still work.
-                        log(f"error handling keypress: {exc!r}")
+                    if event.value == 1 and not held:
+                        held = True
+                        started_at = time.monotonic()
+                        events.put(("press", 0.0))
+                    elif event.value == 0 and held:
                         held = False
-                        try:
-                            recorder.stop()
-                        except Exception:
-                            pass
+                        events.put(("release", time.monotonic() - started_at))
     except KeyboardInterrupt:
         log("bye")
     finally:

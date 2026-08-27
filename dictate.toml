@@ -56,11 +56,13 @@ carry_initial_prompt = false
 # How to deliver the text:
 #   "type"      ydotool synthesises the keystrokes. Works in terminals and
 #               browsers alike, and never touches your clipboard.
-#   "paste"     clipboard + Ctrl+V. Faster for long text, but Ctrl+V does not
-#               paste in most terminals: they bind Ctrl+Shift+V, and zsh reads
-#               Ctrl+V as quoted-insert.
+#   "paste"     clipboard + paste keystroke (see paste_key below).
 #   "clipboard" copy only; paste it yourself.
 mode = "paste"
+# Keystroke sent to paste. Terminals (VTE: gnome-terminal, Terminator,
+# kitty...) paste with Ctrl+Shift+V; browsers and editors read it as
+# paste-as-plain-text, which is all dictation ever is.
+paste_key = "ctrl+shift+v"
 # Milliseconds between keystrokes in "type" mode. 0 is fastest.
 key_delay = 0
 # Milliseconds each key is held down in "type" mode (default was 20). 0 is fastest.

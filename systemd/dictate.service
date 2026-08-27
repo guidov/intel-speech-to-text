@@ -7,8 +7,12 @@ Wants=whisper-server.service
 Type=simple
 WorkingDirectory=/home/guido/intel-speech-to-text
 ExecStart=/scratch/guido/stt/venv/bin/python /home/guido/intel-speech-to-text/dictate.py
-Restart=on-failure
+Restart=always
 RestartSec=2
+# the process pings WATCHDOG=1; if it wedges (audio or clipboard stall),
+# systemd restarts it instead of leaving a deaf listener running
+WatchdogSec=60
+NotifyAccess=all
 
 [Install]
 WantedBy=default.target
