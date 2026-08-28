@@ -8,8 +8,9 @@ timeout = 120.0
 
 [hotkey]
 # evdev key name for push-to-talk. Hold to record, release to transcribe.
-# Common choices: KEY_RIGHTCTRL, KEY_RIGHTALT, KEY_RIGHTMETA, KEY_SCROLLLOCK
-key = "KEY_RIGHTCTRL"
+# Common choices: KEY_RIGHTSHIFT, KEY_RIGHTCTRL, KEY_RIGHTALT, KEY_RIGHTMETA, KEY_SCROLLLOCK
+# (right ctrl is jeannie's live-talk key, right alt is jeannie's speak-to-box key)
+key = "KEY_RIGHTSHIFT"
 # Ignore taps shorter than this (seconds) so a normal Ctrl press does nothing.
 min_duration = 0.25
 
