@@ -2,6 +2,12 @@
 Description=Push-to-talk dictation client (whisper.cpp backend)
 After=whisper-server.service
 Wants=whisper-server.service
+# Bound to the graphical session, not default.target: started at boot it wins
+# the race against GNOME importing DISPLAY/WAYLAND_DISPLAY/XAUTHORITY into the
+# user manager, and then ydotool and the clipboard tools cannot reach the
+# session at all.
+PartOf=graphical-session.target
+After=graphical-session.target
 
 [Service]
 Type=simple
@@ -15,4 +21,4 @@ WatchdogSec=60
 NotifyAccess=all
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target

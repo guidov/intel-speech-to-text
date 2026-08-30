@@ -40,12 +40,30 @@ DEFAULT_CONFIG = Path(__file__).with_name("dictate.toml")
 # ydotool speaks raw kernel keycodes; see linux/input-event-codes.h
 KEY_LEFTCTRL = 29
 KEY_LEFTSHIFT = 42
+KEY_LEFTALT = 56
+KEY_LEFTMETA = 125
 KEY_V = 47
+KEY_INSERT = 110
 
-# modifier names accepted in output.paste_key
+# Names accepted in output.paste_key. The modifiers are the left-hand ones
+# because ydotool is synthesising them, not you: nothing distinguishes them
+# to the application, and the right-hand keys are the ones a push-to-talk
+# hotkey is likely to be sitting on.
 PASTE_MODIFIERS = {
     "ctrl": KEY_LEFTCTRL,
     "shift": KEY_LEFTSHIFT,
+    "alt": KEY_LEFTALT,
+    "super": KEY_LEFTMETA,
+    "meta": KEY_LEFTMETA,
+}
+
+# Final key of the chord. Shift+Insert is worth knowing about: VTE terminals
+# accept it as paste just like Ctrl+Shift+V, and it is a two-key chord rather
+# than a three-key one, so there is less synthetic modifier state in flight.
+PASTE_KEYS = {
+    "v": KEY_V,
+    "insert": KEY_INSERT,
+    "ins": KEY_INSERT,
 }
 
 
@@ -190,6 +208,102 @@ class Transcriber:
 # output
 # --------------------------------------------------------------------------
 
+# Clipboard tools, in preference order: name, write command, read command,
+# and the environment variable the pair cannot work without.
+#
+# Which pair is invisible depends on the compositor. GNOME/Mutter advertises
+# no data-control protocol -- neither zwlr_data_control_manager_v1 nor
+# ext_data_control_manager_v1 -- so a client can neither set nor receive the
+# selection without keyboard focus. wl-copy and wl-paste both get it the only
+# way left to them: they open a real xdg_toplevel titled "wl-clipboard", take
+# focus, do their business, and destroy the window. That is the whole-window
+# flash, and note that it is *both* tools -- reading flashes exactly like
+# writing, so verifying an xclip write through wl-paste puts the flash right
+# back. The reader is therefore paired to the writer, never mixed.
+#
+# An X11 selection owner needs no focus at all; it owns an unmapped window.
+# Mutter mirrors the X CLIPBOARD into the Wayland selection, so on a session
+# with Xwayland the xclip pair does the whole job with nothing on screen.
+CLIPBOARD_TOOLS = (
+    ("xclip",
+     ["xclip", "-selection", "clipboard"],
+     ["xclip", "-selection", "clipboard", "-o"],
+     "DISPLAY"),
+    ("wl-copy",
+     ["wl-copy"],
+     ["wl-paste", "--no-newline"],
+     None),
+)
+
+
+class Clipboard:
+    """The selection, via whichever tool pair this session can use unseen."""
+
+    def __init__(self, preference: str = "auto"):
+        self.tools = [
+            (name, write, read)
+            for name, write, read, needs in CLIPBOARD_TOOLS
+            if preference in ("auto", name)
+            and shutil.which(write[0]) and shutil.which(read[0])
+            and (needs is None or os.environ.get(needs))
+        ]
+        if not self.tools:
+            log(f"no clipboard tool available (clipboard_tool={preference!r}); "
+                "paste mode will fall back to typing")
+        else:
+            log(f"clipboard via {self.tools[0][0]}")
+
+    def _read(self, timeout: float) -> bytes | None:
+        if not self.tools:
+            return None
+        try:
+            return subprocess.run(
+                self.tools[0][2], capture_output=True, timeout=timeout
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    def get(self) -> bytes | None:
+        return self._read(2.0)
+
+    def _settled(self, expected: bytes, read: list[str], deadline: float) -> bool:
+        """Wait until the tool that just wrote actually serves the new content.
+
+        wl-copy in particular returns as soon as it owns the selection, which
+        can be before the compositor will hand that content to anyone asking
+        for it; pasting inside that window delivers the previous dictation.
+        """
+        while True:
+            try:
+                got = subprocess.run(
+                    read, capture_output=True, timeout=1
+                ).stdout
+            except (OSError, subprocess.SubprocessError):
+                got = None
+            if got == expected:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.02)
+
+    def set(self, data: bytes, verify: bool = True, timeout: float = 1.0) -> bool:
+        for index, (name, write, read) in enumerate(list(self.tools)):
+            try:
+                subprocess.run(write, input=data, timeout=2, check=True)
+            except (OSError, subprocess.SubprocessError) as exc:
+                log(f"{name} failed: {exc}")
+                continue
+            if not verify or self._settled(data, read, time.monotonic() + timeout):
+                if index:
+                    # Whatever works here is what this session supports; stop
+                    # paying for the failed one on every later dictation.
+                    log(f"clipboard: switching to {name}")
+                    self.tools.insert(0, self.tools.pop(index))
+                return True
+            log(f"clipboard: {name} never served the new text")
+        return False
+
+
 class Typist:
     """Delivers transcribed text to whatever window has focus.
 
@@ -205,13 +319,17 @@ class Typist:
         self.key_delay = int(ocfg.get("key_delay", 0))
         self.key_hold = int(ocfg.get("key_hold", 0))
         self.restore = ocfg.get("restore_clipboard", True)
+        self.settle = int(ocfg.get("paste_settle_ms", 20)) / 1000.0
         self.paste_key = ocfg.get("paste_key", "ctrl+v").lower().strip()
-        mods = [part.strip() for part in self.paste_key.split("+")[:-1]]
+        parts = [part.strip() for part in self.paste_key.split("+")]
         try:
-            self.paste_mods = [PASTE_MODIFIERS[m] for m in mods]
-        except KeyError:
-            log(f"unknown paste_key {self.paste_key!r}, using ctrl+v")
-            self.paste_mods = [KEY_LEFTCTRL]
+            self.paste_mods = [PASTE_MODIFIERS[m] for m in parts[:-1]]
+            self.paste_code = PASTE_KEYS[parts[-1]]
+        except (KeyError, IndexError):
+            log(f"unknown paste_key {self.paste_key!r} (modifiers: "
+                f"{'/'.join(PASTE_MODIFIERS)}; keys: {'/'.join(PASTE_KEYS)}), "
+                "using ctrl+v")
+            self.paste_mods, self.paste_code = [KEY_LEFTCTRL], KEY_V
         self.env = dict(os.environ)
         self.socket = self.env.setdefault(
             "YDOTOOL_SOCKET", f"/run/user/{os.getuid()}/.ydotool_socket"
@@ -219,6 +337,10 @@ class Typist:
         if self.mode in ("type", "paste") and not os.path.exists(self.socket):
             log(f"ydotool socket missing: {self.socket} -- "
                 "text cannot be delivered. Is ydotoold running?")
+        self.clipboard = (
+            Clipboard(ocfg.get("clipboard_tool", "auto"))
+            if self.mode in ("paste", "clipboard") else None
+        )
 
     def _ydotool(self, args: list[str]) -> bool:
         try:
@@ -234,32 +356,6 @@ class Typist:
             return False
         return True
 
-    def _clipboard_get(self) -> bytes | None:
-        try:
-            return subprocess.run(
-                ["wl-paste", "--no-newline"], capture_output=True, timeout=2
-            ).stdout
-        except (OSError, subprocess.SubprocessError) as exc:
-            log(f"could not read clipboard: {exc}")
-            return None
-
-    def _clipboard_readback(self) -> bytes | None:
-        """Quiet clipboard read used to verify wl-copy landed."""
-        try:
-            return subprocess.run(
-                ["wl-paste", "--no-newline"], capture_output=True, timeout=1
-            ).stdout
-        except (OSError, subprocess.SubprocessError):
-            return None
-
-    def _clipboard_set(self, data: bytes) -> bool:
-        try:
-            subprocess.run(["wl-copy"], input=data, timeout=2, check=True)
-            return True
-        except (OSError, subprocess.SubprocessError) as exc:
-            log(f"wl-copy failed: {exc}")
-            return False
-
     def _type(self, text: str) -> None:
         self._ydotool([
             "type",
@@ -274,8 +370,8 @@ class Typist:
             self._type(text)
             return
 
-        previous = self._clipboard_get() if self.restore else None
-        if not self._clipboard_set(text.encode()):
+        previous = self.clipboard.get() if self.restore else None
+        if not self.clipboard.set(text.encode()):
             # A hung compositor clipboard must not turn dictation into
             # silence; typing is slower but always lands.
             log("clipboard unavailable, typing instead")
@@ -284,34 +380,30 @@ class Typist:
         if self.mode == "clipboard":
             return
 
-        # wl-copy can return before the compositor registers the new
-        # selection; pasting that fast delivers whatever was on the clipboard
-        # before (a one-dictation lag). Wait until the new text is actually
-        # readable before sending the keystroke.
-        expected = text.encode()
-        deadline = time.monotonic() + 1.0
-        while time.monotonic() < deadline:
-            if self._clipboard_readback() == expected:
-                break
-            time.sleep(0.05)
-        else:
-            log("clipboard never showed the new text, typing instead")
-            self._type(text)
-            return
+        # The xclip pair verifies the X selection, which is all it can see
+        # without opening a window; mutter mirroring that into the Wayland
+        # selection is the one link left unverified. It is event-driven and
+        # ordered ahead of the keystroke -- spawning ydotool alone costs
+        # ~27 ms -- but this is the dial to turn if a paste ever delivers the
+        # previous dictation.
+        if self.settle:
+            time.sleep(self.settle)
 
         press = [f"{code}:1" for code in self.paste_mods]
         release = [f"{code}:0" for code in reversed(self.paste_mods)]
         if not self._ydotool(
-            ["key", *press, f"{KEY_V}:1", f"{KEY_V}:0", *release]
+            ["key", *press, f"{self.paste_code}:1", f"{self.paste_code}:0", *release]
         ):
             log("paste keystroke failed, typing instead")
             self._type(text)
             return
 
-        if previous is not None:
+        # Empty is not restorable: both writers reject empty input, and there
+        # was nothing worth putting back anyway.
+        if previous:
             # Give the target app a moment to read the selection back.
             time.sleep(0.25)
-            self._clipboard_set(previous)
+            self.clipboard.set(previous, verify=False)
 
 
 # Ordered by preference. aplay is deliberately absent: it cannot decode the
@@ -323,19 +415,40 @@ SOUND_PLAYERS = (
 )
 
 
+# Which cues `feedback.sound` asks for. It accepts a bool for all or nothing,
+# or any subset of these by name -- the "done" blip in particular is redundant
+# once the text lands in front of you, and it is the one that gets mistaken
+# for a terminal bell.
+SOUND_EVENTS = ("start", "done", "error")
+
+
+def sound_events(value) -> set[str]:
+    """Read `feedback.sound`: a bool, one event name, or a list of them."""
+    if isinstance(value, bool):
+        return set(SOUND_EVENTS) if value else set()
+    names = [value] if isinstance(value, str) else list(value)
+    wanted = {str(name).strip().lower() for name in names}
+    unknown = wanted - set(SOUND_EVENTS)
+    if unknown:
+        log(f"unknown feedback.sound entries {sorted(unknown)}; "
+            f"valid names are {', '.join(SOUND_EVENTS)}")
+    return wanted & set(SOUND_EVENTS)
+
+
 class Feedback:
     """Optional audible/visual cues. Never fatal: dictation matters, cues do not."""
 
     def __init__(self, cfg: dict):
         fcfg = cfg.get("feedback", {})
         self.notify = bool(fcfg.get("notify", False)) and bool(shutil.which("notify-send"))
+        self.sounds = sound_events(fcfg.get("sound", True))
 
         self.build_cmd = None
-        if fcfg.get("sound", True):
+        if self.sounds:
             for name, build in SOUND_PLAYERS:
                 if shutil.which(name):
                     self.build_cmd = build
-                    log(f"sound cues via {name}")
+                    log(f"sound cues via {name} on {', '.join(sorted(self.sounds))}")
                     break
             else:
                 log("no audio player found "
@@ -349,8 +462,8 @@ class Feedback:
         except OSError as exc:
             log(f"feedback command {cmd[0]!r} failed: {exc}")
 
-    def _play(self, name: str) -> None:
-        if self.build_cmd is None:
+    def _play(self, event: str, name: str) -> None:
+        if self.build_cmd is None or event not in self.sounds:
             return
         path = f"/usr/share/sounds/freedesktop/stereo/{name}.oga"
         if os.path.exists(path):
@@ -362,17 +475,16 @@ class Feedback:
         self._spawn(["notify-send", "-t", "1500", "-a", "dictate", "dictate", body])
 
     def recording(self) -> None:
-        self._play("dialog-information")
+        self._play("start", "dialog-information")
         self._notify("Recording…")
 
     def done(self, text: str) -> None:
-        self._play("message")
+        self._play("done", "message")
         self._notify(text[:80] if text else "(nothing heard)")
 
     def error(self) -> None:
-        self._play("dialog-error")
+        self._play("error", "dialog-error")
         self._notify("Transcription failed")
-
 
 # --------------------------------------------------------------------------
 # systemd watchdog

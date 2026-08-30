@@ -61,9 +61,12 @@ carry_initial_prompt = false
 #   "paste"     clipboard + paste keystroke (see paste_key below).
 #   "clipboard" copy only; paste it yourself.
 mode = "paste"
-# Keystroke sent to paste. Terminals (VTE: gnome-terminal, Terminator,
-# kitty...) paste with Ctrl+Shift+V; browsers and editors read it as
-# paste-as-plain-text, which is all dictation ever is.
+# Keystroke sent to paste: modifiers from ctrl/shift/alt/super, then v or
+# insert. Terminals (VTE: gnome-terminal, Terminator, kitty...) paste with
+# Ctrl+Shift+V; browsers and editors read that as paste-as-plain-text, which
+# is all dictation ever is. VTE also accepts "shift+insert", a two-key chord
+# instead of a three-key one -- worth trying if the three-key version makes
+# the window flicker as it lands.
 paste_key = "ctrl+shift+v"
 # Milliseconds between keystrokes in "type" mode. 0 is fastest.
 key_delay = 0
@@ -71,9 +74,30 @@ key_delay = 0
 key_hold = 0
 # "paste" mode only: restore whatever was on the clipboard before we clobbered it.
 restore_clipboard = true
+# Pause between the clipboard write and the paste keystroke. With
+# clipboard_tool = "xclip" the write is verified against the X selection, and
+# mutter's mirroring of that into the Wayland selection is the one link that
+# cannot be checked without opening a window. Raise this if a paste ever
+# delivers the previous dictation; 0 disables it.
+paste_settle_ms = 20
+# Which tool writes the clipboard: "auto", "xclip", or "wl-copy".
+#
+# This is what causes the window to flicker at paste time. GNOME/Mutter
+# advertises no data-control protocol, so wl-copy cannot set the selection
+# without a serial from a focused surface: it opens a real window titled
+# "wl-clipboard", takes keyboard focus, sets the selection and destroys the
+# window -- once for the text and once more to restore your clipboard. xclip
+# owns an unmapped X window instead, needs no focus, and mutter mirrors the X
+# CLIPBOARD into the Wayland one, so the paste is invisible. "auto" prefers
+# xclip when DISPLAY is set (Xwayland is running under GNOME) and falls back
+# to wl-copy, verifying through the Wayland selection either way.
+clipboard_tool = "auto"
 
 [feedback]
 # desktop notification on start/stop
 notify = false
-# audible cue on record start/stop
-sound = true
+# Audible cues. true/false for all or nothing, or pick the ones you want from
+# "start" (key pressed, now listening), "done" (transcript delivered) and
+# "error". The "done" blip is what sounds like a terminal bell -- the text
+# appearing already tells you it worked -- so only "start" is on by default.
+sound = ["start"]

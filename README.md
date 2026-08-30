@@ -88,9 +88,52 @@ journalctl --user -u dictate -f     # watch it work
 Settings live in `dictate.toml`.
 
 Text is delivered with `ydotool type` by default, which works in terminals and
-browsers alike. `mode = "paste"` is faster for long text but only suits GUI
-apps: most terminals bind Ctrl+Shift+V rather than Ctrl+V, and zsh reads
-Ctrl+V as quoted-insert. `mode = "clipboard"` copies without delivering.
+browsers alike. `mode = "paste"` is faster for long text; set `paste_key` to
+whatever the target binds, since most terminals want Ctrl+Shift+V rather than
+Ctrl+V and zsh reads Ctrl+V as quoted-insert. `mode = "clipboard"` copies
+without delivering.
+
+### Why paste mode uses xclip on GNOME
+
+Setting the Wayland clipboard needs a serial from a focused surface unless the
+compositor offers a data-control protocol. Mutter offers neither
+`zwlr_data_control_manager_v1` nor `ext_data_control_manager_v1`, so `wl-copy`
+gets its serial the only way left to it: it opens a real `xdg_toplevel` titled
+"wl-clipboard", takes keyboard focus, sets the selection, and destroys the
+window. That is a visible flicker on every paste — twice per dictation with
+`restore_clipboard = true` — and it briefly steals focus from the window the
+paste keystroke is aimed at.
+
+This is true of `wl-paste` as well, which is the part that is easy to miss:
+*receiving* the selection needs keyboard focus for the same reason setting it
+does, so reading the clipboard opens exactly the same window as writing it.
+Verifying an xclip write by reading it back with `wl-paste` therefore puts the
+flash straight back. The reader is paired to the writer and never mixed.
+
+An X11 selection owner needs no focus at all; it owns an unmapped window. Since
+mutter mirrors the X CLIPBOARD into the Wayland selection, `xclip` does the same
+job with nothing appearing on screen, and far faster: ~8 ms to set and verify,
+against ~125 ms for the wl-clipboard pair. `clipboard_tool = "auto"` prefers `xclip` when `DISPLAY` is
+set and falls back to `wl-copy` otherwise. Force one with
+`clipboard_tool = "xclip"` or `"wl-copy"`.
+
+On the xclip path the write is verified against the X selection — all that can
+be seen without opening a window — which leaves mutter's mirroring of that into
+the Wayland selection as the one unverified link. It is event-driven and
+ordered ahead of the keystroke (spawning `ydotool` alone costs ~27 ms), and
+`paste_settle_ms` is the dial to turn if a paste ever delivers the previous
+dictation.
+
+Because that fallback depends on the session environment, `dictate.service` is
+`WantedBy=graphical-session.target`. Started from `default.target` it wins the
+race against GNOME importing `DISPLAY`, `WAYLAND_DISPLAY` and `XAUTHORITY` into
+the user manager, and then neither the clipboard tools nor `ydotool` can find
+the session.
+
+Audible cues are per-event: `sound = ["start", "done", "error"]`, or `true` /
+`false` for all or nothing. The default is `["start"]` — the "done" blip is
+easy to mistake for a terminal bell, and the text appearing already tells you
+it worked.
 
 ### Where the time goes, and two optimisations not to make
 
