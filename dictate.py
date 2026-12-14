@@ -524,6 +524,43 @@ def start_watchdog() -> None:
 # hotkey
 # --------------------------------------------------------------------------
 
+# --------------------------------------------------------------------------
+# interruption / barge-in
+# --------------------------------------------------------------------------
+
+def interrupt_playback() -> None:
+    """Interrupt VoiceMode speech and summary TTS playback immediately."""
+    # 1. VoiceMode control socket
+    sock_path = Path.home() / ".voicemode" / "control.sock"
+    if sock_path.exists():
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(0.08)
+                s.connect(str(sock_path))
+                s.sendall(b'{"command": "stop"}\n')
+        except Exception:
+            pass
+
+    # 2. Kill summary player PID if active
+    pid_path = Path.home() / ".voicemode" / "summary_player.pid"
+    if pid_path.exists():
+        try:
+            pid = int(pid_path.read_text().strip())
+            os.kill(pid, 15)
+        except Exception:
+            pass
+        try:
+            pid_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    # 3. Safeguard: kill pw-play playing summary audio
+    try:
+        subprocess.run(["pkill", "-f", "voicemode_summary"], timeout=0.1)
+    except Exception:
+        pass
+
+
 def device_paths() -> list[str]:
     """All readable event devices.
 
@@ -638,6 +675,7 @@ def main() -> int:
             kind, duration = events.get()
             try:
                 if kind == "press":
+                    interrupt_playback()
                     recorder.start()
                     feedback.recording()
                 else:
@@ -669,6 +707,7 @@ def main() -> int:
                     if event.value == 1 and not held:
                         held = True
                         started_at = time.monotonic()
+                        threading.Thread(target=interrupt_playback, daemon=True).start()
                         events.put(("press", 0.0))
                     elif event.value == 0 and held:
                         held = False

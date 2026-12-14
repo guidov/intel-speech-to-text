@@ -1,8 +1,9 @@
 # dictate — configuration
 
 [server]
-# whisper.cpp server endpoint (started by whisper-server.service)
-url = "http://127.0.0.1:8910/inference"
+# Cohere Transcribe 2.0 Nano STT server endpoint (started by cohere-stt.service)
+#url = "http://127.0.0.1:8910/inference"
+url = "http://127.0.0.1:8890/inference"
 # seconds to wait for a transcription before giving up
 timeout = 120.0
 
